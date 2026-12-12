@@ -28,6 +28,7 @@ import org.cyclonedx.proto.v1_7.Vulnerability;
 import org.cyclonedx.proto.v1_7.VulnerabilityAffects;
 import org.dependencytrack.vulnanalysis.api.RetryableVulnAnalysisException;
 import org.dependencytrack.vulnanalysis.api.VulnAnalyzer;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import trivy.proto.cache.v1.BlobInfo;
@@ -62,11 +63,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 final class TrivyVulnAnalyzer implements VulnAnalyzer {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(TrivyVulnAnalyzer.class);
     private static final String TOKEN_HEADER = "Trivy-Token";
+    private static final Pattern EPOCH_PREFIX_PATTERN = Pattern.compile("^\\d+:");
 
     private final HttpClient httpClient;
     private final String apiBaseUrl;
@@ -249,6 +252,29 @@ final class TrivyVulnAnalyzer implements VulnAnalyzer {
             }
         }
 
+        if (srcName == null) {
+            final String upstream = upstreamQualifierOf(purl);
+            if (upstream != null) {
+                final int versionSeparatorIndex = upstream.indexOf('@');
+                if (versionSeparatorIndex == -1) {
+                    srcName = upstream;
+                } else {
+                    srcName = upstream.substring(0, versionSeparatorIndex);
+                    if (srcVersion == null) {
+                        srcVersion = upstream.substring(versionSeparatorIndex + 1);
+                    }
+                }
+            }
+        }
+
+        // Without a source version, Trivy compares the binary version, so carry its epoch over.
+        if (srcVersion == null
+                && srcEpoch == null
+                && epoch != null
+                && !EPOCH_PREFIX_PATTERN.matcher(purl.getVersion()).find()) {
+            srcEpoch = epoch;
+        }
+
         final PackageInfo.Builder pkg = pkgs.computeIfAbsent(pkgType, _ -> PackageInfo.newBuilder());
 
         final trivy.proto.common.Package.Builder packageBuilder = trivy.proto.common.Package.newBuilder()
@@ -264,6 +290,22 @@ final class TrivyVulnAnalyzer implements VulnAnalyzer {
         Optional.ofNullable(srcEpoch).ifPresent(packageBuilder::setSrcEpoch);
 
         pkg.addPackages(packageBuilder);
+    }
+
+    /// Returns the source package that Syft records in the `upstream` qualifier, as `<name>` or `<name>@<version>`.
+    /// RPMs are excluded, because their `upstream` holds a source RPM file name.
+    private static @Nullable String upstreamQualifierOf(PackageURL purl) {
+        if (!PackageURL.StandardTypes.DEBIAN.equals(purl.getType()) && !"apk".equals(purl.getType())) {
+            return null;
+        }
+
+        final Map<String, String> qualifiers = purl.getQualifiers();
+        final String upstream = qualifiers != null ? qualifiers.get("upstream") : null;
+        if (upstream == null || upstream.isBlank() || upstream.startsWith("@") || upstream.endsWith("@")) {
+            return null;
+        }
+
+        return upstream;
     }
 
     private List<Result> analyzeBlob(BlobInfo blobInfo) throws InterruptedException {

@@ -31,9 +31,12 @@ import org.cyclonedx.proto.v1_7.VulnerabilityAffects;
 import org.dependencytrack.vulnanalysis.api.RetryableVulnAnalysisException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import trivy.proto.cache.v1.PutBlobRequest;
 import trivy.proto.common.CVSS;
 import trivy.proto.common.DataSource;
+import trivy.proto.common.PackageInfo;
 import trivy.proto.common.PkgIdentifier;
 import trivy.proto.scanner.v1.Result;
 import trivy.proto.scanner.v1.ScanResponse;
@@ -534,6 +537,63 @@ class TrivyVulnAnalyzerTest {
                 PutBlobRequest.parseFrom(putBlobRequests.get(0).getBody());
         assertThat(putBlobRequest.getBlobInfo().getOs().getFamily()).isEqualTo("debian");
         assertThat(putBlobRequest.getBlobInfo().getOs().getName()).isEqualTo("13.6");
+    }
+
+    @ParameterizedTest(name = "[{index}] purl={0}")
+    @CsvSource(
+            delimiter = '|',
+            value = {
+                // Syft: source name only, the source version equals the binary version.
+                "pkg:deb/debian/libssl3@3.0.11-1~deb12u2?arch=amd64&distro=debian-12&upstream=openssl"
+                        + " | openssl | 3.0.11-1~deb12u2 | 0",
+                // Syft: source version differs from the binary version, which carries an inline epoch.
+                "pkg:deb/debian/bsdutils@1:2.38.1-5%2Bb1?arch=amd64&distro=debian-12&upstream=util-linux%402.38.1-5"
+                        + " | util-linux | 2.38.1-5 | 0",
+                // Source version falls back to the binary version, including its epoch qualifier.
+                "pkg:deb/debian/passwd@4.13%2Bdfsg1-1%2Bdeb12u2?arch=amd64&distro=debian-12&epoch=1&upstream=shadow"
+                        + " | shadow | 4.13+dfsg1-1+deb12u2 | 1",
+                // Syft: Alpine origin package.
+                "pkg:apk/alpine/ssl_client@1.36.1-r31?arch=x86_64&distro=alpine-3.20.10&upstream=busybox"
+                        + " | busybox | 1.36.1-r31 | 0",
+                // No source information: the epoch qualifier is carried over.
+                "pkg:deb/debian/passwd@4.13%2Bdfsg1-1%2Bdeb12u2?arch=amd64&distro=debian-12&epoch=1"
+                        + " | passwd | 4.13+dfsg1-1+deb12u2 | 1",
+                // No source information: an inline epoch is not doubled by the epoch qualifier.
+                "pkg:deb/debian/passwd@1:4.13%2Bdfsg1-1%2Bdeb12u2?arch=amd64&distro=debian-12&epoch=1"
+                        + " | passwd | 1:4.13+dfsg1-1+deb12u2 | 0",
+                // Syft: RPM source package file names are not package names.
+                "pkg:rpm/redhat/openssl-libs@3.0.7-27.el9?arch=x86_64&distro=rhel-9&upstream=openssl-3.0.7-27.el9.src.rpm"
+                        + " | openssl-libs | 3.0.7-27.el9 | 0",
+            })
+    void shouldDeriveOsPackageSourceWithoutTrivyProperties(
+            String purl, String expectedSrcName, String expectedSrcVersion, int expectedSrcEpoch) throws Exception {
+        stubTrivyEndpoints(ScanResponse.getDefaultInstance());
+
+        final Bom bom = Bom.newBuilder()
+                .addComponents(Component.newBuilder()
+                        .setBomRef("1")
+                        .setName("acme-lib")
+                        .setPurl(purl)
+                        .setType(CLASSIFICATION_LIBRARY)
+                        .build())
+                .build();
+
+        analyzer.analyze(bom);
+
+        final var putBlobRequests =
+                WireMock.findAll(postRequestedFor(urlPathEqualTo("/twirp/trivy.cache.v1.Cache/PutBlob")));
+        assertThat(putBlobRequests).hasSize(1);
+
+        final PutBlobRequest putBlobRequest =
+                PutBlobRequest.parseFrom(putBlobRequests.get(0).getBody());
+        assertThat(putBlobRequest.getBlobInfo().getPackageInfosList())
+                .flatMap(PackageInfo::getPackagesList)
+                .singleElement()
+                .satisfies(pkg -> {
+                    assertThat(pkg.getSrcName()).isEqualTo(expectedSrcName);
+                    assertThat(pkg.getSrcVersion()).isEqualTo(expectedSrcVersion);
+                    assertThat(pkg.getSrcEpoch()).isEqualTo(expectedSrcEpoch);
+                });
     }
 
     @Test
